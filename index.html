@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no" />
+<title>QR Code Scanner (Mobile)</title>
+
+<!-- Google Icons -->
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200" />
+
+<style>
+  body { 
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial; 
+    margin: 0; 
+    padding: 0; 
+    display: flex; 
+    flex-direction: column; 
+    height: 100vh; 
+    background: #000; 
+    color: #fff;
+  }
+
+  #view { 
+    position: relative; 
+    flex: 1;
+    background: #000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }
+
+  video { 
+    width: 100%; 
+    height: 100%; 
+    object-fit: cover;  
+  } 
+
+  #canvas { 
+    position: absolute; 
+    inset: 0; 
+    pointer-events: none; 
+  }
+
+  #controls { 
+    position: absolute;
+    bottom: 5%;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 12px;
+    display: flex; 
+    align-items: center;
+  }
+
+  #response { 
+    position: absolute;
+    bottom: 15%;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 12px;
+    display: flex; 
+    align-items: center;
+  }
+
+  #result, 
+  #apiResult { 
+    padding: 6px 10px; 
+    border-radius: 6px; 
+    background: rgba(0,0,0,0.6); 
+    white-space: pre-wrap; 
+  }
+
+  button { 
+    padding: 20px 31px;
+    border-radius: 50%;
+    border: none;
+    background: transparent;
+    color: #fff;
+    cursor: pointer; 
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+    color: #888; /* 灰色 */
+  }
+
+  .material-symbols-outlined {
+    font-size: 2rem;
+    font-variation-settings: 'FILL' 0; /* 預設空心 */  
+  }
+
+  .material-symbols-outlined.active {
+    font-variation-settings: 'FILL' 1; /* 使用中變實心 */  
+  }
+</style>
+</head>
+
+<body>
+  <!-- 視訊區 -->
+  <div id="view">
+    <video id="video" playsinline autoplay></video>
+    <canvas id="canvas"></canvas>
+  </div>
+
+  <!-- 控制按鈕 -->
+  <div id="controls">
+    <button id="startBtn"><span class="material-symbols-outlined">play_circle</span></button>
+    <button id="stopBtn" disabled><span class="material-symbols-outlined">pause_circle</span></button>
+    <button id="torchBtn" disabled><span class="material-symbols-outlined">flashlight_on</span></button>
+  </div>
+
+  <!-- 掃描結果 -->
+  <div id="response">
+    <div id="result">尚未掃描到 QR Code</div>
+    <div id="apiResult"></div>
+  </div>
+
+  <script src="https://unpkg.com/jsqr/dist/jsQR.js"></script>
+  <script>
+  (async () => {
+    const video    = document.getElementById('video');
+    const canvas   = document.getElementById('canvas');
+    const ctx      = canvas.getContext('2d');
+    const startBtn = document.getElementById('startBtn');
+    const stopBtn  = document.getElementById('stopBtn');
+    const torchBtn = document.getElementById('torchBtn');
+    const resultEl = document.getElementById('result');
+    const apiEl    = document.getElementById('apiResult');
+
+    let stream = null, scanning = false, scanLoopHandle = null;
+    let videoTrack = null, torchOn = false;
+    let scanLineY = 0, scanLineDir = 2;
+
+    const API_URL = "https://APIURL"; // 改成你的 API
+
+    // 隱藏 canvas 給 jsQR 用
+    const hiddenCanvas = document.createElement('canvas');
+    const hiddenCtx = hiddenCanvas.getContext('2d');
+
+    // 檢查 BarcodeDetector 支援
+    const hasBarcodeDetector = (
+      'BarcodeDetector' in window && 
+      (await (async () => {
+        try { 
+          const formats = await BarcodeDetector.getSupportedFormats(); 
+          return formats && formats.length > 0;
+        } catch (e) { 
+          return false; 
+        }
+      })())
+    );
+
+    let barcodeDetector = null;
+    if (hasBarcodeDetector) {
+      try {
+        barcodeDetector = new BarcodeDetector({ formats: ['qr_code'] });
+      } catch (e) {
+        barcodeDetector = null;
+      }
+    }
+
+    // 開啟相機
+    async function startCamera() {
+      if (stream) return;
+      stream = await navigator.mediaDevices.getUserMedia({ 
+        video: { facingMode: { ideal: "environment" } }, 
+        audio: false 
+      });
+      video.srcObject = stream;
+      await video.play();
+
+      videoTrack = stream.getVideoTracks()[0] || null;
+      if (videoTrack && videoTrack.getCapabilities) {
+        const caps = videoTrack.getCapabilities();
+        torchBtn.disabled = !caps.torch;
+      }
+    }
+
+    // 停止相機
+    async function stopCamera() {
+      if (!stream) return;
+      stream.getTracks().forEach(t => t.stop());
+      stream = null; 
+      video.srcObject = null; 
+      videoTrack = null; 
+      torchBtn.disabled = true;
+    }
+
+    // 手電筒切換
+    async function toggleTorch() {
+      if (!videoTrack) return;
+      torchOn = !torchOn;
+      await videoTrack.applyConstraints({ advanced: [{ torch: torchOn }] });
+
+      const icon = torchBtn.querySelector("span");
+      if (torchOn) {
+        icon.classList.add("active");
+      } else {
+        icon.classList.remove("active");
+      }
+    }
+
+    // 掃描迴圈
+    async function scanLoop() {
+      if (!scanning) return;
+      if (video.readyState < video.HAVE_ENOUGH_DATA) {
+        scanLoopHandle = requestAnimationFrame(scanLoop);
+        return;
+      }
+
+      // 畫面尺寸
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      hiddenCanvas.width = video.videoWidth;
+      hiddenCanvas.height = video.videoHeight;
+
+      // 清除舊線條
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      // 紅色掃描線
+      ctx.strokeStyle = 'red';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(0, scanLineY);
+      ctx.lineTo(canvas.width, scanLineY);
+      ctx.stroke();
+
+      scanLineY += scanLineDir;
+      if (scanLineY > canvas.height || scanLineY < 0) scanLineDir *= -1;
+
+      let detected = false;
+
+      // BarcodeDetector
+      if (barcodeDetector) {
+        try {
+          const codes = await barcodeDetector.detect(video);
+          if (codes && codes.length) {
+            detected = true;
+            await handleResult(codes[0].rawValue, codes[0].boundingBox);
+          }
+        } catch (e) {
+          console.warn('BarcodeDetector error', e);
+        }
+      }
+
+      // jsQR fallback
+      if (!detected) {
+        try {
+          hiddenCtx.drawImage(video, 0, 0, hiddenCanvas.width, hiddenCanvas.height);
+          const imgData = hiddenCtx.getImageData(0, 0, hiddenCanvas.width, hiddenCanvas.height);
+          const code = jsQR(imgData.data, imgData.width, imgData.height, { inversionAttempts: "attemptBoth" });
+          if (code) {
+            await handleResult(code.data, code.location);
+          }
+        } catch (e) {
+          console.error(e);
+        }
+      }
+
+      if (scanning) scanLoopHandle = requestAnimationFrame(scanLoop);
+    }
+
+    // 處理掃描結果
+    async function handleResult(text, box) {
+      scanning = false;
+      resultEl.textContent = "掃描結果: " + text;
+      apiEl.textContent = "等待 API 回應...";
+
+      // 綠框顯示
+      if (box) {
+        ctx.strokeStyle = 'lime';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+
+        if (box.x !== undefined) { 
+          // BarcodeDetector
+          ctx.strokeRect(box.x, box.y, box.width, box.height);
+        } else { 
+          // jsQR
+          ctx.moveTo(box.topLeftCorner.x, box.topLeftCorner.y);
+          ctx.lineTo(box.topRightCorner.x, box.topRightCorner.y);
+          ctx.lineTo(box.bottomRightCorner.x, box.bottomRightCorner.y);
+          ctx.lineTo(box.bottomLeftCorner.x, box.bottomLeftCorner.y);
+          ctx.closePath();
+          ctx.stroke();
+        }
+      }
+
+      // 呼叫 API
+      try {
+        const res = await fetch(API_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ qr: text })
+        });
+        const json = await res.json();
+
+        apiEl.textContent = `姓名: ${json.name || '-'}\n時間: ${json.time || '-'}\nCode: ${json.code || '-'}`;
+
+        startBtn.disabled = false;
+        // stopBtn.disabled = true;
+        startBtn.querySelector("span").classList.remove("active");
+      } catch (err) {
+        console.error('API error', err);
+        apiEl.textContent = 'API 回傳失敗';
+      }
+    }
+
+    // 開始按鈕
+    startBtn.addEventListener('click', async () => {
+      startBtn.disabled = true;
+      stopBtn.disabled = false;
+      startBtn.querySelector("span").classList.add("active");
+
+      await startCamera();
+      scanning = true; 
+      scanLoop();
+    });
+
+    // 停止按鈕
+    stopBtn.addEventListener('click', async () => {
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
+      startBtn.querySelector("span").classList.remove("active");
+
+      scanning = false;
+      if (scanLoopHandle) {
+        cancelAnimationFrame(scanLoopHandle);
+        scanLoopHandle = null;
+      }
+      await stopCamera();
+
+      resultEl.textContent = '已停止'; 
+      apiEl.textContent = '';
+    });
+
+    // 手電筒
+    torchBtn.addEventListener('click', toggleTorch);
+
+    // 離開頁面自動停止
+    window.addEventListener('pagehide', async () => {
+      scanning = false;
+      if (scanLoopHandle) cancelAnimationFrame(scanLoopHandle);
+      await stopCamera();
+    });
+  })();
+  </script>
+</body>
+</html>
